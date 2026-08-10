@@ -27,18 +27,18 @@ Rendre la correspondance Airtable → Rekordbox déterministe et éviter les fau
 - Ajouter `Spotify Track ID` et `ISRC` au modèle Airtable lu par RekordBot.
 - Extraire le Spotify Track ID depuis `Lien Spotify` si nécessaire.
 - Introduire un `TrackMatcher` avec la stratégie :
-  1. ISRC exact
-  2. Spotify Track ID exact
+  1. Spotify Track ID exact lorsqu'une source locale explicite existe
+  2. ISRC exact
   3. titre + artiste normalisés exacts
   4. sinon aucune écriture automatique
 - Supprimer le fallback silencieux sur titre seul en mode écriture.
 - Exposer dans le résultat la méthode de matching utilisée.
 
 ### Critères d'acceptation
-- [ ] Un match ambigu ne modifie jamais `master.db`.
-- [ ] ISRC et Spotify ID sont prioritaires sur titre/artiste.
-- [ ] Le dry-run indique pourquoi et comment chaque morceau a été matché.
-- [ ] Tests couvrant exact match, ambiguïté et absence de match.
+- [x] Un match ambigu ne modifie jamais `master.db`.
+- [x] Spotify ID explicite et ISRC sont prioritaires sur titre/artiste.
+- [x] Le dry-run indique pourquoi et comment chaque morceau a été matché.
+- [x] Tests couvrant exact match, ambiguïté et absence de match.
 
 ---
 
@@ -58,19 +58,18 @@ Faire d'Airtable le tableau de bord de la préparation des morceaux.
   - `Hot cues générés`
 - Définir des statuts explicites :
   - `À préparer`
-  - `Fichier introuvable`
-  - `Match ambigu`
-  - `Prêt à importer`
-  - `Importé`
+  - `Fichier trouvé`
+  - `Fichier absent`
+  - `Prêt pour Rekordbox`
   - `Erreur`
 - Ne jamais écraser une erreur sans conserver le diagnostic utile.
 - Garantir qu'un dry-run ne modifie jamais Airtable.
 
 ### Critères d'acceptation
-- [ ] Chaque ligne traitée possède un état compréhensible sans consulter les logs console.
-- [ ] Les erreurs de matching et d'import sont visibles dans Airtable.
-- [ ] Un import réussi stocke la date de dernière synchro.
-- [ ] Tests sur les transitions d'état.
+- [x] Chaque ligne traitée possède un état compréhensible sans consulter les logs console.
+- [x] Les erreurs de matching et d'import sont visibles dans Airtable.
+- [x] Un import réussi stocke la date de dernière synchro.
+- [x] Tests sur les transitions d'état et le dry-run sans PATCH.
 
 ---
 
@@ -93,9 +92,9 @@ Réduire les responsabilités du service actuel et rendre les composants testabl
 - Supprimer les tests reposant sur `Reflection` pour atteindre des méthodes privées.
 
 ### Critères d'acceptation
-- [ ] `AirtableSyncService` ne contient plus de logique HTTP ni de règles de mapping.
-- [ ] Les mappings sont testés via API publique.
-- [ ] Les composants peuvent être testés sans accès réseau ni vraie base Rekordbox.
+- [x] `AirtableSyncService` ne contient plus de logique HTTP ni de règles de mapping.
+- [x] Les mappings sont testés via API publique.
+- [x] Les composants peuvent être testés sans accès réseau ni vraie base Rekordbox.
 
 ---
 

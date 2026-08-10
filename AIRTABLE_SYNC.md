@@ -1,101 +1,72 @@
 # Synchronisation Airtable → RekordBot
 
-RekordBot peut utiliser une table Airtable comme boîte d'entrée pour les morceaux préparés depuis Spotify/MacroDroid.
+RekordBot lit les morceaux préparés par l’application mobile dans Airtable, retrouve leur fichier dans la bibliothèque Rekordbox puis applique les qualifications via le `WorkflowImportService` existant.
 
-## Flux
+## Fonctionnement
 
 ```text
-Spotify partagé
-    ↓
-MacroDroid
-    ↓
-Airtable
-    ↓
-RekordBot --airtable-sync
-    ↓
-WorkflowImportService
-    ↓
-Rekordbox
+RekordBot mobile → Airtable → RekordBot PC → base Rekordbox
 ```
 
-La synchronisation ne crée pas un second moteur d'écriture Rekordbox : chaque ligne Airtable est convertie en document Workflow 2.0 puis passée au `WorkflowImportService` existant.
-
-## Prérequis
-
-- Le morceau doit déjà exister dans la bibliothèque Rekordbox et son fichier doit être accessible sur disque.
-- Rekordbox doit être fermé pour une synchronisation réelle.
-- Le token Airtable doit disposer de `data.records:read` et `data.records:write` sur la base concernée.
-- Commencer par un `--dryrun` est recommandé.
+La version PC travaille directement dans une copie sauvegardée de `master.db` : aucun XML intermédiaire n’est généré. Rekordbox doit être fermé pendant une synchronisation réelle. Les écritures de métadonnées, tags, cues et playlists restent transactionnelles. `--dryrun` ne modifie ni la base, ni Airtable.
 
 ## Configuration
-
-Copier `.env.example` vers `.env` et renseigner au minimum :
 
 ```dotenv
 AIRTABLE_TOKEN=pat...
 AIRTABLE_BASE_ID=app...
 AIRTABLE_TABLE_ID=tbl...
-```
-
-Valeurs optionnelles :
-
-```dotenv
 AIRTABLE_VIEW=
 AIRTABLE_STATUS_FIELD=Statut
 AIRTABLE_PENDING_STATUS=À préparer dans Rekordbox
-AIRTABLE_READY_STATUS=Prêt à mixer
 ```
 
-Le fichier `.env` est chargé automatiquement par `CueGen.Console` et ne doit pas être commité.
+Le token doit avoir `data.records:read` et `data.records:write` sur la base. `.env` reste local et ne doit jamais être commité.
 
-## Champs Airtable lus
+## Champs lus
 
-La synchronisation lit actuellement les champs suivants :
-
+- `Spotify Track ID`
+- `ISRC`
 - `Titre`
 - `Artiste`
-- `Genre Soundcharts`
+- `Genre brut`
 - `Énergie`
 - `Mood`
 - `Situation`
 - `Lien Spotify`
-- `Commentaires`
-- `Statut`
+- `Commentaire`
+- `Statut`, uniquement pour sélectionner les lignes à traiter
 
-Seuls les enregistrements dont `Statut` vaut `AIRTABLE_PENDING_STATUS` sont sélectionnés.
+Le Spotify Track ID peut être extrait d’un lien `open.spotify.com/track/...` ou d’une URI `spotify:track:...`.
 
-## Correspondance avec le Workflow 2.0
+## Matching déterministe
 
-- `Titre` + `Artiste` servent à retrouver de manière déterministe le morceau déjà présent dans Rekordbox.
-- Le chemin réellement connu de Rekordbox est ensuite utilisé dans le document d'import.
-- `Mood` est converti vers la couleur/étiquette de la taxonomie Workflow.
-- `Énergie` devient la note 1–5.
-- `Genre Soundcharts` est conservé lorsqu'il existe dans la taxonomie ; sinon RekordBot tente un mapping vers la famille connue (`House`, `Techno`, `Pop`, etc.).
-- `Situation` est convertie vers les situations actuellement acceptées par la taxonomie.
-- Le statut Workflow est dérivé des informations disponibles : `Mood` → `Energy` → `Tags` → `Hot Cues`.
+L’ordre est strict :
 
-Les playlists attendues sont calculées par `WorkflowPlaylistPlan`, exactement comme pour un import JSON classique.
+1. `Spotify Track ID`, seulement si le catalogue local fournit explicitement cet identifiant pour le candidat ;
+2. `ISRC` exact après normalisation ;
+3. `Titre + artiste` exact après normalisation.
+
+Il n’existe aucun fallback sur le titre seul. Une ambiguïté ou un fichier absent bloque l’import et produit un diagnostic. `djmdContent.SrcID` n’est jamais interprété comme un Spotify Track ID : sa sémantique n’est pas suffisamment garantie.
+
+Le chemin retrouvé est ensuite revérifié par `WorkflowTrackResolver` avant toute transaction Rekordbox.
+
+## Retour Airtable
+
+Chaque ligne traitée reçoit son propre `PATCH`, sans jamais modifier `Statut` :
+
+- `État RekordBot` : `À traiter`, `Fichier trouvé`, `Fichier absent`, `Prêt pour Rekordbox` ou `Erreur` ;
+- `Erreur RekordBot` : diagnostic d’absence, ambiguïté ou erreur d’import ;
+- `Méthode de matching` : `Spotify Track ID`, `ISRC` ou `Titre + artiste` ;
+- `Dernière synchro` : date UTC ISO 8601.
+
+Une réussite aboutit à `Prêt pour Rekordbox`. Une correspondance dont le fichier n’existe plus aboutit à `Fichier absent`. Les ambiguïtés et erreurs d’import aboutissent à `Erreur`.
 
 ## Exécution
 
-Vérification sans aucune écriture :
-
 ```powershell
 dotnet run --project CueGen.Console -- --airtable-sync --dryrun
-```
-
-Synchronisation réelle :
-
-```powershell
 dotnet run --project CueGen.Console -- --airtable-sync
 ```
 
-En mode réel, les protections existantes de RekordBot restent actives : Rekordbox doit être fermé et une sauvegarde vérifiée de `master.db` est créée avant mutation.
-
-Après un import réussi, le statut Airtable est remplacé par `AIRTABLE_READY_STATUS`. En `--dryrun`, Airtable n'est jamais modifié.
-
-## Résolution des morceaux
-
-La résolution privilégie un titre et un artiste normalisés identiques. Si l'artiste Airtable ne correspond pas mais qu'un seul morceau Rekordbox possède ce titre, ce morceau est retenu avec un avertissement. En cas d'ambiguïté, le morceau est ignoré et l'erreur apparaît dans le résultat JSON de la synchronisation.
-
-Cette stratégie évite d'écrire sur un morceau ambigu et laisse `WorkflowImportService` effectuer une seconde vérification sur le chemin, le titre et l'artiste avant toute modification.
+Toujours commencer par le dry-run sur la base visée. Pour la synchronisation réelle, RekordBot vérifie la fermeture de Rekordbox et crée une sauvegarde avant la première mutation.

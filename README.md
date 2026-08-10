@@ -38,6 +38,12 @@ Rekordbox needs to be shut down when CueGen runs. All tracks should already have
 In Mixed in Key you should have Serato integration checked on the settings page and have exported cue points (Click "Export cue points for existing files"). 
 Serato integration writes cue points information to ID3 tags within the media files allowing CueGen to read it.
 
+## RekordBot mobile et Airtable
+
+`--airtable-sync` synchronise l'inbox créée par RekordBot mobile directement vers la base Rekordbox, sans XML. Le matching est déterministe (`Spotify Track ID` explicite, puis `ISRC`, puis `Titre + artiste`) et refuse les ambiguïtés ainsi que le titre seul. Chaque résultat est renvoyé dans les champs `État RekordBot`, `Erreur RekordBot`, `Méthode de matching` et `Dernière synchro`, sans écraser `Statut`.
+
+Voir [AIRTABLE_SYNC.md](AIRTABLE_SYNC.md) pour la configuration, les champs exacts et les précautions liées à `master.db`.
+
 ## Usage
 
 CueGen is a console application (open an issue if you're interested in a GUI).

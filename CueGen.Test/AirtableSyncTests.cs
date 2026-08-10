@@ -3,13 +3,14 @@ using NUnit.Framework;
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Reflection;
 
 namespace CueGen.Test
 {
     [TestFixture]
     public class AirtableSyncTests
     {
+        private const string SpotifyId = "5lFNqg3eMNMuJsnFRKB460";
+
         [Test]
         public void OptionsLoadTrimsValuesAndKeepsExpectedDefaults()
         {
@@ -21,8 +22,7 @@ namespace CueGen.Test
                 [AirtableSyncOptions.ViewVariable] = " A preparer "
             };
 
-            var options = AirtableSyncOptions.Load(name =>
-                values.TryGetValue(name, out var value) ? value : null);
+            var options = AirtableSyncOptions.Load(name => values.TryGetValue(name, out var value) ? value : null);
 
             Assert.That(options.Token, Is.EqualTo("pat-test"));
             Assert.That(options.BaseId, Is.EqualTo("app123"));
@@ -30,134 +30,173 @@ namespace CueGen.Test
             Assert.That(options.View, Is.EqualTo("A preparer"));
             Assert.That(options.StatusFieldName, Is.EqualTo("Statut"));
             Assert.That(options.PendingStatus, Is.EqualTo("À préparer dans Rekordbox"));
-            Assert.That(options.ReadyStatus, Is.EqualTo("Prêt à mixer"));
         }
 
         [Test]
         public void OptionsLoadRejectsMissingRequiredCredentials()
         {
-            var exception = Assert.Throws<InvalidOperationException>(() =>
-                AirtableSyncOptions.Load(_ => null));
-
+            var exception = Assert.Throws<InvalidOperationException>(() => AirtableSyncOptions.Load(_ => null));
             Assert.That(exception.Message, Does.Contain(AirtableSyncOptions.TokenVariable));
             Assert.That(exception.Message, Does.Contain(AirtableSyncOptions.BaseIdVariable));
             Assert.That(exception.Message, Does.Contain(AirtableSyncOptions.TableIdVariable));
         }
 
         [Test]
-        public void MoodAliasesMapToCanonicalWorkflowMood()
+        public void MatcherUsesExplicitSpotifyCandidateBeforeIsrc()
         {
-            var service = CreateService();
-            var warnings = new List<string>();
+            var result = new AirtableTrackMatcher().Match(
+                new AirtableSourceRecord { SpotifyTrackId = SpotifyId, Isrc = "FR-AAA-12-12345" },
+                new[]
+                {
+                    Candidate("spotify", spotifyId: SpotifyId, isrc: "OTHER"),
+                    Candidate("isrc", isrc: "FR-AAA-12-12345")
+                });
 
-            var mood = (WorkflowMood)InvokePrivate(
-                service,
-                "MapMood",
-                new List<string> { "Énergique", "Sombre" },
-                warnings);
-
-            Assert.That(mood, Is.Not.Null);
-            Assert.That(mood.Label, Is.EqualTo("Énergie"));
-            Assert.That(mood.Color, Is.EqualTo("Red"));
-            Assert.That(warnings, Has.Some.Contains("several moods"));
+            Assert.That(result.Success, Is.True);
+            Assert.That(result.Candidate.ContentId, Is.EqualTo("spotify"));
+            Assert.That(result.Method, Is.EqualTo(AirtableTrackMatcher.SpotifyMethod));
         }
 
         [Test]
-        public void SoundchartsGenreCanProduceSeveralWorkflowTags()
+        public void MatcherDoesNotAssumeARekordboxSourceIdIsSpotify()
         {
-            var service = CreateService();
-            var warnings = new List<string>();
+            var result = new AirtableTrackMatcher().Match(
+                new AirtableSourceRecord
+                {
+                    SpotifyTrackId = SpotifyId,
+                    Title = "Open Eye Signal",
+                    Artist = "Jon Hopkins"
+                },
+                new[] { Candidate("content", title: "Open Eye Signal", artist: "Jon Hopkins") });
 
-            var genres = (IList<string>)InvokePrivate(
-                service,
-                "MapGenres",
-                "Afro House Remix",
-                warnings);
-
-            Assert.That(genres, Is.EquivalentTo(new[] { "Afro House", "House", "Remix" }));
-            Assert.That(genres.Distinct(StringComparer.Ordinal).Count(), Is.EqualTo(genres.Count));
+            Assert.That(result.Success, Is.True);
+            Assert.That(result.Method, Is.EqualTo(AirtableTrackMatcher.TitleArtistMethod));
         }
 
         [Test]
-        public void SituationAliasesMapAndUnknownValuesAreIgnored()
+        public void MatcherNeverFallsBackToTitleOnly()
         {
-            var service = CreateService();
-            var warnings = new List<string>();
+            var result = new AirtableTrackMatcher().Match(
+                new AirtableSourceRecord { Title = "Same title" },
+                new[] { Candidate("one", title: "Same title", artist: "First") });
 
-            var situations = (IList<string>)InvokePrivate(
-                service,
-                "MapSituations",
-                new List<string> { "Peak-time", "Festival", "Unknown" },
-                warnings);
-
-            Assert.That(situations, Is.EquivalentTo(new[] { "Peak Time", "Main Floor" }));
-            Assert.That(warnings, Has.Some.Contains("Unknown"));
+            Assert.That(result.Kind, Is.EqualTo(AirtableTrackMatchKind.NotFound));
+            Assert.That(result.Diagnostic, Does.Contain("titre + artiste exact"));
         }
 
         [Test]
-        public void CompleteAirtableMetadataBuildsHotCuesWorkflowStage()
+        public void MatcherDiagnosesAmbiguityAndMissingLocalFile()
         {
-            var service = CreateService();
-            var assembly = typeof(AirtableSyncService).Assembly;
-            var sourceType = assembly.GetType("CueGen.Workflow.AirtableSourceRecord", throwOnError: true);
-            var matchType = assembly.GetType("CueGen.Workflow.RekordboxTrackMatch", throwOnError: true);
-            var source = Activator.CreateInstance(sourceType, nonPublic: true);
-            var match = Activator.CreateInstance(matchType, nonPublic: true);
+            var matcher = new AirtableTrackMatcher();
+            var source = new AirtableSourceRecord { Isrc = "FR-AAA-12-12345", Title = "Track", Artist = "Artist" };
+            var ambiguous = matcher.Match(source, new[]
+            {
+                Candidate("one", isrc: source.Isrc), Candidate("two", isrc: source.Isrc)
+            });
+            var missing = matcher.Match(source, new[] { Candidate("one", isrc: source.Isrc, fileExists: false) });
 
-            Set(source, "Title", "Track title");
-            Set(source, "Artist", "Artist name");
-            Set(source, "SoundchartsGenre", "Afro House Remix");
-            Set(source, "Energy", 4);
-            Set(source, "Moods", new List<string> { "Énergique" });
-            Set(source, "Situations", new List<string> { "Festival", "Peak-time" });
+            Assert.That(ambiguous.Kind, Is.EqualTo(AirtableTrackMatchKind.Ambiguous));
+            Assert.That(ambiguous.Diagnostic, Does.Contain("2 candidats"));
+            Assert.That(missing.Kind, Is.EqualTo(AirtableTrackMatchKind.NotFound));
+            Assert.That(missing.Diagnostic, Does.Contain("fichier local est absent"));
+        }
 
-            Set(match, "Title", "Track title");
-            Set(match, "Artist", "Artist name");
-            Set(match, "Path", "/music/Artist name - Track title.mp3");
-
-            var document = (WorkflowImportDocument)InvokePrivate(
-                service,
-                "BuildDocument",
-                source,
-                match,
-                new List<string>());
+        [Test]
+        public void MapperBuildsWorkflowDocumentThroughPublicApi()
+        {
+            var mapper = new AirtableWorkflowMapper(WorkflowTaxonomy.LoadDefault());
+            var warnings = new List<string>();
+            var document = mapper.Map(
+                new AirtableSourceRecord
+                {
+                    Title = "Track title",
+                    Artist = "Artist name",
+                    Isrc = "FR-AAA-12-12345",
+                    RawGenre = "Afro House Remix",
+                    Energy = 4,
+                    Moods = new List<string> { "Énergique", "Sombre" },
+                    Situations = new List<string> { "Festival", "Peak-time", "Unknown" }
+                },
+                Candidate("content", "Track title", "Artist name", isrc: "FR-AAA-12-12345"),
+                warnings);
 
             Assert.That(document.Status, Is.EqualTo("Hot Cues"));
-            Assert.That(document.Track.Title, Is.EqualTo("Track title"));
-            Assert.That(document.Track.Artist, Is.EqualTo("Artist name"));
+            Assert.That(document.Track.Isrc, Is.EqualTo("FR-AAA-12-12345"));
             Assert.That(document.Mood.Label, Is.EqualTo("Énergie"));
             Assert.That(document.Energy, Is.EqualTo(4));
             Assert.That(document.MyTags.Genres, Is.EquivalentTo(new[] { "Afro House", "House", "Remix" }));
             Assert.That(document.MyTags.Situations, Is.EquivalentTo(new[] { "Main Floor", "Peak Time" }));
-            Assert.That(document.HotCues, Is.Null);
+            Assert.That(warnings, Has.Some.Contains("several moods"));
+            Assert.That(warnings, Has.Some.Contains("Unknown"));
         }
 
-        private static AirtableSyncService CreateService()
+        [Test]
+        public void DryRunNeverPatchesAirtable()
         {
-            return new AirtableSyncService(
+            var airtable = new FakeAirtableClient(new AirtableSourceRecord
+            {
+                Id = "rec1", Title = "Track", Artist = "Artist"
+            });
+            var service = new AirtableSyncService(
                 new Config { DryRun = true },
-                WorkflowTaxonomy.LoadDefault(),
-                new AirtableSyncOptions
-                {
-                    Token = "test-token",
-                    BaseId = "app-test",
-                    TableId = "tbl-test"
-                });
+                airtable,
+                new FakeCatalog(Candidate("content", "Track", "Artist")),
+                new AirtableTrackMatcher(),
+                new AirtableWorkflowMapper(WorkflowTaxonomy.LoadDefault()),
+                new SuccessfulImporter());
+
+            var result = service.Synchronize();
+
+            Assert.That(result.Success, Is.True);
+            Assert.That(result.Tracks.Single().RekordbotState, Is.EqualTo(AirtableRekordbotStates.Ready));
+            Assert.That(result.Tracks.Single().MatchMethod, Is.EqualTo(AirtableTrackMatcher.TitleArtistMethod));
+            Assert.That(airtable.Updates, Is.Empty);
         }
 
-        private static object InvokePrivate(object target, string methodName, params object[] arguments)
+        private static RekordboxTrackCandidate Candidate(
+            string id,
+            string title = "Track",
+            string artist = "Artist",
+            string spotifyId = null,
+            string isrc = null,
+            bool fileExists = true)
         {
-            var method = target.GetType().GetMethod(
-                methodName,
-                BindingFlags.Instance | BindingFlags.NonPublic)
-                ?? throw new MissingMethodException(target.GetType().FullName, methodName);
-            return method.Invoke(target, arguments);
+            return new RekordboxTrackCandidate
+            {
+                ContentId = id,
+                Title = title,
+                Artist = artist,
+                SpotifyTrackId = spotifyId,
+                Isrc = isrc,
+                Path = "/music/" + id + ".mp3",
+                FileExists = fileExists
+            };
         }
 
-        private static void Set(object target, string propertyName, object value)
+        private sealed class FakeAirtableClient : IAirtableClient
         {
-            target.GetType().GetProperty(propertyName, BindingFlags.Instance | BindingFlags.Public)
-                ?.SetValue(target, value);
+            private readonly IList<AirtableSourceRecord> records;
+            public IList<AirtableRecordUpdate> Updates { get; } = new List<AirtableRecordUpdate>();
+            public FakeAirtableClient(params AirtableSourceRecord[] records) => this.records = records;
+            public IList<AirtableSourceRecord> ListPendingRecords() => records;
+            public void UpdateRecord(string recordId, AirtableRecordUpdate update) => Updates.Add(update);
+        }
+
+        private sealed class FakeCatalog : IRekordboxTrackCatalog
+        {
+            private readonly IList<RekordboxTrackCandidate> candidates;
+            public FakeCatalog(params RekordboxTrackCandidate[] candidates) => this.candidates = candidates;
+            public IList<RekordboxTrackCandidate> Load() => candidates;
+        }
+
+        private sealed class SuccessfulImporter : IWorkflowImportRunner
+        {
+            public WorkflowImportResult Import(WorkflowImportDocument document) => new WorkflowImportResult
+            {
+                Success = true,
+                DryRun = true,
+                ContentId = "content"
+            };
         }
     }
 }
