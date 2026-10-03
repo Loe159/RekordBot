@@ -171,11 +171,15 @@ namespace CueGen.Workflow
                     errors.Add($"Hot Cue {cue.Slot} must use color '{mapping.Color}'");
                 if (!cue.PositionMs.HasValue || cue.PositionMs.Value < 0)
                     errors.Add($"Hot Cue {cue.Slot} position_ms must be non-negative");
-                if (cue.Slot != "B" && cue.Slot != "C" && cue.PhraseStartVerified != true)
+                if (cue.Slot != "B" && cue.Slot != "F" && cue.Slot != "C" && cue.Slot != "H" && cue.PhraseStartVerified != true)
                     errors.Add($"Hot Cue {cue.Slot} must be verified on the first beat of a phrase");
-                if (cue.Slot == "B" && cue.VocalSectionVerified != true)
-                    errors.Add("Hot Cue B must be verified as the start of an audible four-beat vocal section");
-                if (cue.Slot != "B" && cue.VocalSectionVerified == true)
+                if (cue.Slot == "H" && cue.PhraseStartVerified != true && cue.LoopStartVerified != true)
+                    errors.Add("Hot Cue H must start on a verified phrase start or loop downbeat");
+                if (cue.Slot != "H" && cue.LoopStartVerified == true)
+                    errors.Add($"Hot Cue {cue.Slot} cannot define loop_start_verified");
+                if ((cue.Slot == "B" || cue.Slot == "F") && cue.VocalSectionVerified != true)
+                    errors.Add($"Hot Cue {cue.Slot} must be verified as a vocal entry");
+                if (cue.Slot != "B" && cue.Slot != "F" && cue.VocalSectionVerified == true)
                     errors.Add($"Hot Cue {cue.Slot} cannot be verified as a vocal section");
                 if (cue.Slot == "C" && cue.DropOffsetBeats != 32)
                     errors.Add("Hot Cue C drop_offset_beats must be exactly 32");

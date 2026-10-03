@@ -68,7 +68,7 @@ namespace CueGen.Workflow
             {
                 Name = ManualVocalName,
                 PositionMs = vocal?.PositionMs ?? timeline.GetTimeMs(0),
-                BeatIndex = vocal == null ? 0 : FindNearestBeat(timeline, vocal.PositionMs)
+                BeatIndex = vocal == null ? 0 : timeline.FindNearestBeatIndex(vocal.PositionMs)
             });
 
             var manualPositions = new HashSet<int>(unmanaged.Select(cue => cue.PositionMs));
@@ -131,14 +131,14 @@ namespace CueGen.Workflow
                     continue;
                 }
 
-                var meanHeight = CalculateLoopMeanWaveformHeight(
+                var meanHeight = WorkflowLoopAnalysis.CalculateMeanHeight(
                     timeline,
                     startBeatIndex,
                     endBeatIndex);
                 if (!meanHeight.HasValue || meanHeight.Value < MinimumLoopMeanWaveformHeight)
                     continue;
 
-                var score = CalculateSeamScore(timeline, startBeatIndex, endBeatIndex);
+                var score = WorkflowLoopAnalysis.CalculateSeamScore(timeline, startBeatIndex, endBeatIndex);
                 if (!score.HasValue || score.Value > MaximumSeamMeanAbsoluteDifference)
                     continue;
                 if (best != null && score.Value >= best.Score)
@@ -154,52 +154,6 @@ namespace CueGen.Workflow
             }
 
             return best;
-        }
-
-        private static double? CalculateLoopMeanWaveformHeight(
-            WorkflowPhraseTimeline timeline,
-            int startBeatIndex,
-            int endBeatIndex)
-        {
-            var start = timeline.GetTimeMs(startBeatIndex) *
-                WorkflowPhraseTimeline.WaveformPointsPerSecond / 1000;
-            var end = timeline.GetTimeMs(endBeatIndex) *
-                WorkflowPhraseTimeline.WaveformPointsPerSecond / 1000;
-            if (start < 0 || end <= start || end > timeline.WaveformHeights.Count)
-                return null;
-
-            long height = 0;
-            for (var index = start; index < end; index++)
-                height += timeline.WaveformHeights[index];
-            return height / (double)(end - start);
-        }
-
-        private static double? CalculateSeamScore(
-            WorkflowPhraseTimeline timeline,
-            int startBeatIndex,
-            int endBeatIndex)
-        {
-            var startCenter = timeline.GetTimeMs(startBeatIndex) *
-                WorkflowPhraseTimeline.WaveformPointsPerSecond / 1000;
-            var endCenter = timeline.GetTimeMs(endBeatIndex) *
-                WorkflowPhraseTimeline.WaveformPointsPerSecond / 1000;
-            var radius = SeamWindowMilliseconds *
-                WorkflowPhraseTimeline.WaveformPointsPerSecond / 1000;
-            if (startCenter - radius < 0 ||
-                endCenter + radius >= timeline.WaveformHeights.Count)
-            {
-                return null;
-            }
-
-            long difference = 0;
-            for (var offset = -radius; offset <= radius; offset++)
-            {
-                difference += Math.Abs(
-                    timeline.WaveformHeights[startCenter + offset] -
-                    timeline.WaveformHeights[endCenter + offset]);
-            }
-
-            return difference / (double)(radius * 2 + 1);
         }
 
         private sealed class SafetyLoopCandidate
@@ -248,13 +202,5 @@ namespace CueGen.Workflow
             }
         }
 
-        private static int FindNearestBeat(WorkflowPhraseTimeline timeline, int positionMs)
-        {
-            return timeline.Beats
-                .OrderBy(beat => Math.Abs((long)beat.TimeMs - positionMs))
-                .ThenBy(beat => beat.Index)
-                .First()
-                .Index;
-        }
     }
 }

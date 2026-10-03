@@ -90,6 +90,8 @@ namespace CueGen
         ///   <c>true</c> to generate deterministic workflow Hot Cues; otherwise, <c>false</c>.
         /// </value>
         public bool GenerateWorkflowHotCues { get; set; }
+
+        public bool PreserveWorkflowPlacements { get; set; }
         /// <summary>
         /// Gets or sets a value indicating whether to remove all generated cue points.
         /// </summary>

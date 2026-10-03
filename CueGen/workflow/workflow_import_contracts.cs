@@ -89,6 +89,9 @@ namespace CueGen.Workflow
         [JsonProperty("phrase_start_verified", Required = Required.Always)]
         public bool? PhraseStartVerified { get; set; }
 
+        [JsonIgnore]
+        internal bool PreserveExistingRow { get; set; }
+
         [JsonProperty("vocal_section_verified")]
         public bool? VocalSectionVerified { get; set; }
 
@@ -97,6 +100,9 @@ namespace CueGen.Workflow
 
         [JsonProperty("loop_beats")]
         public int? LoopBeats { get; set; }
+
+        [JsonProperty("loop_start_verified")]
+        public bool? LoopStartVerified { get; set; }
 
         [JsonIgnore]
         public int? LoopEndMs { get; set; }
@@ -108,6 +114,7 @@ namespace CueGen.Workflow
         public int BeatIndex { get; set; }
         public int? PhraseNumber { get; set; }
         public string Rule { get; set; }
+        public int? SourcePositionMs { get; set; }
     }
 
     public sealed class WorkflowHotCueProposal
@@ -126,6 +133,7 @@ namespace CueGen.Workflow
         public int? ColorTableIndex { get; set; }
         public int PositionMs { get; set; }
         public int? LoopBeats { get; set; }
+        public bool ActiveLoop { get; set; }
     }
 
     public sealed class WorkflowMemoryCue
@@ -145,6 +153,7 @@ namespace CueGen.Workflow
         public int? LoopBeats { get; set; }
         public int? LoopEndMs { get; set; }
         public bool Managed { get; set; }
+        public bool ActiveLoop { get; set; }
     }
 
     public sealed class WorkflowMemoryCueProposal

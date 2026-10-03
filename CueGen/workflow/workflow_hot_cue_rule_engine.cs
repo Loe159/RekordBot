@@ -9,6 +9,9 @@ namespace CueGen.Workflow
     {
         public const double MinimumVocalMeanWaveformHeight = 2.0;
         public const int MinimumVocalSectionBeats = 4;
+        public const int MinimumMainVocalDurationBeats = 8;
+        public const int MaximumMainVocalGapBeats = 2;
+        public const double MaximumOutroRepetitionMeanDifference = 1.0;
         public WorkflowHotCueProposal Generate(
             WorkflowPhraseTimeline timeline,
             WorkflowTaxonomy taxonomy)
@@ -51,8 +54,11 @@ namespace CueGen.Workflow
                     phrases
                         .Skip(dropIndex + 1)
                         .FirstOrDefault(phrase => phrase.Group == PhraseGroup.Bridge);
+                var usedFirstDownFallback = breakdown == null;
+                if (usedFirstDownFallback)
+                    breakdown = phrases.FirstOrDefault(phrase => phrase.Group == PhraseGroup.Down);
                 if (breakdown == null)
-                    proposal.Warnings.Add("E missing: no Down or Bridge phrase was found after the drop");
+                    proposal.Warnings.Add("E missing: no Down phrase or Bridge after the drop was found");
                 else
                     AddPhraseCue(
                         proposal,
@@ -60,6 +66,7 @@ namespace CueGen.Workflow
                         timeline,
                         "E",
                         breakdown,
+                        usedFirstDownFallback ? "first_down_when_no_breakdown_after_drop" :
                         breakdown.Group == PhraseGroup.Down ? "first_down_after_drop" : "first_bridge_after_drop");
             }
 
@@ -143,25 +150,173 @@ namespace CueGen.Workflow
             });
         }
 
+        // PWV3 heights are quantized envelopes, not speech probabilities. Reject isolated
+        // stem leakage while allowing short words separated by brief pauses.
+        public const int MinimumFirstVocalActiveMilliseconds = 400;
+        public const int MinimumFirstVocalSpanMilliseconds = 500;
+        public const int MaximumFirstVocalGapMilliseconds = 200;
+
         private static void AddFirstVocalCue(
             WorkflowHotCueProposal proposal,
             WorkflowTaxonomy taxonomy,
             WorkflowPhraseTimeline timeline)
         {
-            var beatIndex = FindFirstVocalSectionBeat(timeline);
-            if (!beatIndex.HasValue)
+            var first = FindFirstVocalAppearance(timeline);
+            if (!first.HasValue)
             {
                 var reason = timeline.VocalWaveformHeights == null || timeline.VocalWaveformHeights.Count == 0
                     ? "no vocal stem waveform analysis was provided"
-                    : "no audible vocal section lasts four consecutive beats";
+                    : "no vocal appearance passes the short-phrase noise filter";
                 proposal.Warnings.Add($"B missing: {reason}");
                 return;
             }
+            AddVocalCue(proposal, taxonomy, timeline, "B", first.Value.StartMs,
+                "first_vocal_appearance_nearest_bar");
 
-            var mapping = GetMapping(taxonomy, "B");
+            var main = FindFirstLongMainVocalSection(timeline);
+            if (!main.HasValue)
+                return;
+            if (main.Value.StartMs <= first.Value.EndMs)
+                return; // The first appearance already belongs to the main section.
+            var anchor = timeline.FindNearestPhraseOrFourBarIndex(main.Value.StartMs);
+            if (!anchor.HasValue || proposal.HotCues.Any(cue =>
+                cue.Slot == "B" && cue.PositionMs == timeline.GetTimeMs(anchor.Value)))
+                return;
+            AddVocalCue(proposal, taxonomy, timeline, "F", main.Value.StartMs,
+                "main_vocal_over_8_beats_nearest_phrase_or_4_bars");
+        }
+
+        private static (int StartMs, int EndMs)? FindFirstLongMainVocalSection(WorkflowPhraseTimeline timeline)
+        {
+            var waveform = timeline.VocalWaveformHeights;
+            if (waveform == null || waveform.Count == 0 || timeline.Beats.Count < 9)
+                return null;
+            var groups = new List<(int StartMs, int EndMs)>();
+            var start = -1;
+            var last = -1;
+            var beatAtLastSample = 0;
+            for (var index = 0; index < waveform.Count; index++)
+            {
+                if (waveform[index] < MinimumVocalMeanWaveformHeight)
+                    continue;
+                if (last >= 0)
+                {
+                    var lastMs = (int)Math.Round(last * 1000.0 / WorkflowPhraseTimeline.WaveformPointsPerSecond);
+                    var gapStart = Math.Min(beatAtLastSample, timeline.Beats.Count - 1 - MaximumMainVocalGapBeats);
+                    var gapMs = timeline.GetTimeMs(gapStart + MaximumMainVocalGapBeats) - timeline.GetTimeMs(gapStart);
+                    var currentMs = (int)Math.Round(index * 1000.0 / WorkflowPhraseTimeline.WaveformPointsPerSecond);
+                    if (currentMs - lastMs > gapMs)
+                    {
+                        groups.Add(((int)Math.Round(start * 1000.0 / WorkflowPhraseTimeline.WaveformPointsPerSecond), lastMs));
+                        start = -1;
+                    }
+                }
+                if (start < 0)
+                    start = index;
+                last = index;
+                var sampleMs = (int)Math.Round(index * 1000.0 / WorkflowPhraseTimeline.WaveformPointsPerSecond);
+                while (beatAtLastSample + 1 < timeline.Beats.Count && timeline.GetTimeMs(beatAtLastSample + 1) <= sampleMs)
+                    beatAtLastSample++;
+            }
+            if (start >= 0)
+                groups.Add(((int)Math.Round(start * 1000.0 / WorkflowPhraseTimeline.WaveformPointsPerSecond),
+                    (int)Math.Round(last * 1000.0 / WorkflowPhraseTimeline.WaveformPointsPerSecond)));
+
+            var means = Enumerable.Range(0, timeline.Beats.Count)
+                .Select(beat => GetVocalMeanHeight(timeline, beat)).ToArray();
+            foreach (var group in groups)
+            {
+                var firstBeat = FindContainingBeat(timeline, group.StartMs);
+                if (firstBeat + MinimumMainVocalDurationBeats >= timeline.Beats.Count ||
+                    group.EndMs - group.StartMs <= timeline.GetTimeMs(firstBeat + MinimumMainVocalDurationBeats) - timeline.GetTimeMs(firstBeat))
+                    continue;
+                // Keep prominence evidence as well as duration. Short strong entries
+                // no longer hide a later sung section, and quiet lead-ins can precede it.
+                var lastBeat = FindContainingBeat(timeline, group.EndMs);
+                var verified = Enumerable.Range(firstBeat, Math.Max(0, lastBeat - firstBeat - 2))
+                    .Any(beat => means.Skip(beat).Take(4).All(mean => mean >= MinimumVocalMeanWaveformHeight) ||
+                        (timeline.Phrases.Any(phrase => beat >= phrase.StartBeatIndex && beat < phrase.StartBeatIndex + 4) &&
+                         means[beat] >= MinimumVocalMeanWaveformHeight / 2 &&
+                         means.Skip(beat).Take(4).Count(mean => mean >= MinimumVocalMeanWaveformHeight) >= 3 &&
+                         means.Skip(beat).Take(4).Average() >= MinimumVocalMeanWaveformHeight));
+                if (!verified)
+                    continue;
+                var onset = group.StartMs;
+                var phraseAtVoice = timeline.Phrases.LastOrDefault(phrase => phrase.StartBeatIndex <= firstBeat);
+                var previous = groups.LastOrDefault(candidate => candidate.EndMs < group.StartMs);
+                if (previous.EndMs > 0 && phraseAtVoice != null &&
+                    previous.StartMs >= timeline.GetTimeMs(phraseAtVoice.StartBeatIndex) &&
+                    firstBeat + 4 < timeline.Beats.Count &&
+                    group.StartMs - previous.EndMs <= timeline.GetTimeMs(firstBeat + 4) - timeline.GetTimeMs(firstBeat) &&
+                    previous.EndMs - previous.StartMs > timeline.GetTimeMs(firstBeat + 8) - timeline.GetTimeMs(firstBeat))
+                    onset = previous.StartMs;
+                return (onset, group.EndMs);
+            }
+            return null;
+        }
+
+        private static int FindContainingBeat(WorkflowPhraseTimeline timeline, int positionMs)
+        {
+            var low = 0;
+            var high = timeline.Beats.Count - 1;
+            while (low < high)
+            {
+                var middle = (low + high + 1) / 2;
+                if (timeline.GetTimeMs(middle) <= positionMs) low = middle;
+                else high = middle - 1;
+            }
+            return low;
+        }
+
+        private static (int StartMs, int EndMs)? FindFirstVocalAppearance(WorkflowPhraseTimeline timeline)
+        {
+            var waveform = timeline.VocalWaveformHeights;
+            if (waveform == null || waveform.Count == 0)
+                return null;
+            var points = WorkflowPhraseTimeline.WaveformPointsPerSecond;
+            var maximumGap = MaximumFirstVocalGapMilliseconds * points / 1000;
+            var minimumActive = MinimumFirstVocalActiveMilliseconds * points / 1000;
+            var minimumSpan = MinimumFirstVocalSpanMilliseconds * points / 1000;
+            var start = -1;
+            var last = -1;
+            var active = 0;
+            (int StartMs, int EndMs)? accepted = null;
+            for (var index = 0; index < waveform.Count; index++)
+            {
+                if (waveform[index] < MinimumVocalMeanWaveformHeight)
+                    continue;
+                if (start < 0 || index - last - 1 > maximumGap)
+                {
+                    if (accepted.HasValue)
+                        return accepted;
+                    start = index;
+                    active = 0;
+                }
+                last = index;
+                active++;
+                if (active >= minimumActive && last - start >= minimumSpan)
+                    accepted = ((int)Math.Round(start * 1000.0 / points),
+                        (int)Math.Round((last + 1) * 1000.0 / points));
+            }
+            return accepted;
+        }
+
+        private static void AddVocalCue(
+            WorkflowHotCueProposal proposal, WorkflowTaxonomy taxonomy,
+            WorkflowPhraseTimeline timeline, string slot, int onsetMs, string rule)
+        {
+            var beatIndex = slot == "F"
+                ? timeline.FindNearestPhraseOrFourBarIndex(onsetMs)
+                : timeline.FindNearestDownbeatIndex(onsetMs);
+            if (!beatIndex.HasValue)
+            {
+                proposal.Warnings.Add($"{slot} missing: the beatgrid has no bar-start marker");
+                return;
+            }
+            var mapping = GetMapping(taxonomy, slot);
             proposal.HotCues.Add(new WorkflowHotCue
             {
-                Slot = "B",
+                Slot = slot,
                 Name = mapping.Name,
                 Color = mapping.Color,
                 PositionMs = timeline.GetTimeMs(beatIndex.Value),
@@ -170,44 +325,20 @@ namespace CueGen.Workflow
             });
             proposal.Evidence.Add(new WorkflowHotCueEvidence
             {
-                Slot = "B",
+                Slot = slot,
                 BeatIndex = beatIndex.Value,
-                PhraseNumber = timeline.Phrases
-                    .FirstOrDefault(phrase =>
-                        phrase.StartBeatIndex <= beatIndex.Value &&
-                        phrase.EndBeatIndexExclusive > beatIndex.Value)?.PhraseNumber,
-                Rule = "first_vocal_section_4_beats"
+                PhraseNumber = timeline.Phrases.FirstOrDefault(phrase =>
+                    phrase.StartBeatIndex <= beatIndex.Value &&
+                    phrase.EndBeatIndexExclusive > beatIndex.Value)?.PhraseNumber,
+                Rule = rule,
+                SourcePositionMs = onsetMs
             });
-        }
-
-        private static int? FindFirstVocalSectionBeat(WorkflowPhraseTimeline timeline)
-        {
-            if (timeline.VocalWaveformHeights == null || timeline.VocalWaveformHeights.Count == 0)
-                return null;
-
-            var runStart = -1;
-            var runLength = 0;
-            for (var beatIndex = 0; beatIndex < timeline.Beats.Count; beatIndex++)
-            {
-                if (GetVocalMeanHeight(timeline, beatIndex) >= MinimumVocalMeanWaveformHeight)
-                {
-                    if (runLength == 0)
-                        runStart = beatIndex;
-                    runLength++;
-                    if (runLength >= MinimumVocalSectionBeats)
-                        return runStart;
-                }
-                else
-                {
-                    runStart = -1;
-                    runLength = 0;
-                }
-            }
-            return null;
         }
 
         private static double GetVocalMeanHeight(WorkflowPhraseTimeline timeline, int beatIndex)
         {
+            if (timeline.VocalWaveformHeights == null || timeline.VocalWaveformHeights.Count == 0)
+                return 0;
             var start = (long)timeline.GetTimeMs(beatIndex) * WorkflowPhraseTimeline.WaveformPointsPerSecond / 1000;
             var end = beatIndex + 1 < timeline.Beats.Count
                 ? (long)timeline.GetTimeMs(beatIndex + 1) * WorkflowPhraseTimeline.WaveformPointsPerSecond / 1000
@@ -224,44 +355,100 @@ namespace CueGen.Workflow
         }
 
         private static void AddOutroLoop(
-            WorkflowHotCueProposal proposal,
-            WorkflowTaxonomy taxonomy,
-            WorkflowPhraseTimeline timeline,
-            IList<WorkflowPhraseSpan> phrases)
+            WorkflowHotCueProposal proposal, WorkflowTaxonomy taxonomy,
+            WorkflowPhraseTimeline timeline, IList<WorkflowPhraseSpan> phrases)
         {
             var outro = phrases.LastOrDefault(phrase => phrase.Group == PhraseGroup.Outro);
-            if (outro == null)
+            var intro = phrases.FirstOrDefault(phrase => phrase.Group == PhraseGroup.Intro);
+            var regions = new List<(WorkflowPhraseSpan Phrase, string Rule)>();
+            if (outro != null) regions.Add((outro, "outro"));
+            if (intro != null) regions.Add((intro, "intro"));
+            foreach (var region in regions)
             {
-                proposal.Warnings.Add("H missing: no Outro phrase was found");
+                var loop = FindLoop(timeline, new[] { region.Phrase }, region.Rule == "intro");
+                if (loop.HasValue)
+                {
+                    AddLoopCue(proposal, taxonomy, timeline, loop.Value.Start, loop.Value.Length,
+                        region.Phrase.PhraseNumber, region.Rule);
+                    return;
+                }
+            }
+            var body = phrases.Where(phrase => phrase != outro && phrase != intro).ToList();
+            var bodyLoop = FindLoop(timeline, body, false);
+            if (bodyLoop.HasValue)
+            {
+                var phrase = body.Single(span => bodyLoop.Value.Start >= span.StartBeatIndex &&
+                    bodyLoop.Value.Start < span.EndBeatIndexExclusive);
+                AddLoopCue(proposal, taxonomy, timeline, bodyLoop.Value.Start, bodyLoop.Value.Length,
+                    phrase.PhraseNumber, "body");
                 return;
             }
+            proposal.Warnings.Add("H missing: no suitable repeating 16- or 8-beat loop was found in Outro, Intro or the rest of the track");
+        }
 
-            var loopBeats = new[] { 16, 8 }.FirstOrDefault(length =>
-                outro.StartBeatIndex + length <= outro.EndBeatIndexExclusive &&
-                outro.StartBeatIndex + length < timeline.Beats.Count);
-            if (loopBeats == 0)
+        private static (int Start, int Length, double Score)? FindLoop(
+            WorkflowPhraseTimeline timeline, IEnumerable<WorkflowPhraseSpan> regions, bool intro)
+        {
+            foreach (var length in new[] { 16, 8 })
             {
-                proposal.Warnings.Add("H missing: the final Outro cannot contain an 8-beat loop");
-                return;
+                var candidates = new List<(int Start, int Length, double Score)>();
+                foreach (var region in regions)
+                {
+                    for (var start = region.StartBeatIndex;
+                        start + length <= region.EndBeatIndexExclusive && start + length < timeline.Beats.Count;
+                        start++)
+                    {
+                        var end = start + length;
+                        if (timeline.Beats[start].BeatNumber != 1 || timeline.Beats[end].BeatNumber != 1)
+                            continue;
+                        var mean = WorkflowLoopAnalysis.CalculateMeanHeight(timeline, start, end);
+                        var seam = intro
+                            ? WorkflowLoopAnalysis.CalculateForwardSeamScore(timeline, start, end)
+                            : WorkflowLoopAnalysis.CalculateSeamScore(timeline, start, end);
+                        if (!mean.HasValue || mean < WorkflowMemoryCueRuleEngine.MinimumLoopMeanWaveformHeight ||
+                            !seam.HasValue || seam > WorkflowMemoryCueRuleEngine.MaximumSeamMeanAbsoluteDifference)
+                            continue;
+                        var compared = end + length <= region.EndBeatIndexExclusive && end + length < timeline.Beats.Count
+                            ? end : start - length >= region.StartBeatIndex ? start - length : start + length / 2;
+                        var comparedLength = compared == start + length / 2 ? length / 2 : length;
+                        var repeat = WorkflowLoopAnalysis.CalculateRepetitionScore(timeline, start, compared, comparedLength);
+                        if (!repeat.HasValue || repeat > (intro ? 2.0 : MaximumOutroRepetitionMeanDifference))
+                            continue;
+                        if (intro)
+                        {
+                            if (comparedLength != length || Enumerable.Range(start, length)
+                                .Any(beat => GetVocalMeanHeight(timeline, beat) >= MinimumVocalMeanWaveformHeight))
+                                continue;
+                            var beatMeans = WorkflowLoopAnalysis.CalculateBeatMeanRepetitionScore(timeline, start, compared, length);
+                            if (!beatMeans.HasValue || beatMeans > 1.0)
+                                continue;
+                        }
+                        candidates.Add((start, length, seam.Value + repeat.Value));
+                    }
+                }
+                if (candidates.Count > 0)
+                    return intro
+                        ? candidates.OrderBy(candidate => candidate.Start).ThenBy(candidate => candidate.Score).First()
+                        : candidates.OrderBy(candidate => candidate.Score).ThenBy(candidate => candidate.Start).First();
             }
+            return null;
+        }
 
+        private static void AddLoopCue(
+            WorkflowHotCueProposal proposal, WorkflowTaxonomy taxonomy, WorkflowPhraseTimeline timeline,
+            int start, int length, int phraseNumber, string region)
+        {
             var mapping = GetMapping(taxonomy, "H");
-            proposal.HotCues.Add(new WorkflowHotCue
-            {
-                Slot = "H",
-                Name = mapping.Name,
-                Color = mapping.Color,
-                PositionMs = timeline.GetTimeMs(outro.StartBeatIndex),
-                PhraseStartVerified = true,
-                LoopBeats = loopBeats,
-                LoopEndMs = timeline.GetTimeMs(outro.StartBeatIndex + loopBeats)
+            proposal.HotCues.Add(new WorkflowHotCue {
+                Slot = "H", Name = mapping.Name, Color = mapping.Color,
+                PositionMs = timeline.GetTimeMs(start),
+                PhraseStartVerified = timeline.Phrases.Any(phrase => phrase.StartBeatIndex == start),
+                LoopStartVerified = true, LoopBeats = length,
+                LoopEndMs = timeline.GetTimeMs(start + length)
             });
-            proposal.Evidence.Add(new WorkflowHotCueEvidence
-            {
-                Slot = "H",
-                BeatIndex = outro.StartBeatIndex,
-                PhraseNumber = outro.PhraseNumber,
-                Rule = $"last_outro_loop_{loopBeats}"
+            proposal.Evidence.Add(new WorkflowHotCueEvidence {
+                Slot = "H", BeatIndex = start, PhraseNumber = phraseNumber,
+                Rule = $"clean_repeating_{region}_loop_{length}"
             });
         }
 

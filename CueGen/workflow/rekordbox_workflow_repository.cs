@@ -206,11 +206,36 @@ namespace CueGen.Workflow
                         Color = mapping.Color,
                         ColorTableIndex = item.Cue.ColorTableIndex,
                         PositionMs = item.Cue.InMsec ?? 0,
-                        LoopBeats = GetLoopBeats(item.Cue)
+                        LoopBeats = GetLoopBeats(item.Cue),
+                        ActiveLoop = item.Cue.ActiveLoop == 1
                     };
                 })
                 .OrderBy(cue => cue.Slot, StringComparer.Ordinal)
                 .ToList();
+        }
+
+        public IList<string> GetContentsWithManagedAutomaticLoops()
+        {
+            return cues.Where(cue => IsManagedCue(cue) && cue.ActiveLoop == 1)
+                .Select(cue => cue.ContentID).Distinct(StringComparer.Ordinal)
+                .OrderBy(id => id, StringComparer.Ordinal).ToList();
+        }
+
+        public int DisableManagedAutomaticLoops(Content content)
+        {
+            var contentId = content.ID;
+            var active = cues.Where(cue => cue.ContentID == contentId &&
+                IsManagedCue(cue) && cue.ActiveLoop == 1).ToList();
+            foreach (var cue in active)
+            {
+                cue.ActiveLoop = 0;
+                cue.rb_local_usn = ++nextCueUsn;
+                cue.updated_at = DateTime.UtcNow;
+                database.Update(cue);
+            }
+            if (active.Count > 0)
+                SyncContentCue(content);
+            return active.Count;
         }
 
         public IList<WorkflowMemoryCueState> GetWorkflowMemoryCueStates(string contentId)
@@ -292,6 +317,12 @@ namespace CueGen.Workflow
                 {
                     foreach (var cue in group)
                         changed |= DeleteCue(cue);
+                    continue;
+                }
+
+                if (desired.PreserveExistingRow)
+                {
+                    desiredByKind.Remove(group.Key);
                     continue;
                 }
 
@@ -722,7 +753,8 @@ namespace CueGen.Workflow
                 PositionMs = cue.InMsec ?? 0,
                 LoopBeats = GetLoopBeats(cue),
                 LoopEndMs = cue.OutMsec.HasValue && cue.OutMsec.Value >= 0 ? cue.OutMsec : null,
-                Managed = IsManagedCue(cue)
+                Managed = IsManagedCue(cue),
+                ActiveLoop = cue.ActiveLoop == 1
             };
         }
 
@@ -758,7 +790,7 @@ namespace CueGen.Workflow
             var expectedLoopSize = desired.LoopBeats.HasValue
                 ? 0x10000 * desired.LoopBeats.Value + 1
                 : (int?)null;
-            var expectedActiveLoop = desired.LoopBeats.HasValue ? 1 : (int?)null;
+            var expectedActiveLoop = desired.LoopBeats.HasValue ? 0 : (int?)null;
             var expectedColor = desired.LoopBeats.HasValue ? 255 : -1;
             return cue.InMsec == desired.PositionMs &&
                 cue.InFrame == Generator.TimeToFrame(desired.PositionMs) &&
@@ -786,7 +818,7 @@ namespace CueGen.Workflow
 
             cue.OutMsec = desired.LoopEndMs.Value;
             cue.OutFrame = Generator.TimeToFrame(desired.LoopEndMs.Value);
-            cue.ActiveLoop = 1;
+            cue.ActiveLoop = 0;
             cue.BeatLoopSize = 0x10000 * desired.LoopBeats.Value + 1;
             cue.CueMicrosec = 0;
             cue.Color = 255;
@@ -828,7 +860,7 @@ namespace CueGen.Workflow
             var expectedOut = desired.LoopBeats.HasValue ? GetLoopEnd(content, desired) : -1;
             var expectedOutFrame = desired.LoopBeats.HasValue ? Generator.TimeToFrame(expectedOut) : 0;
             var expectedLoopSize = desired.LoopBeats.HasValue ? 0x10000 * desired.LoopBeats.Value + 1 : (int?)null;
-            var expectedActiveLoop = desired.LoopBeats.HasValue ? 1 : (int?)null;
+            var expectedActiveLoop = desired.LoopBeats.HasValue ? 0 : (int?)null;
             var expectedColor = desired.LoopBeats.HasValue ? 255 : -1;
             if (cue.InMsec == desired.PositionMs &&
                 cue.InFrame == Generator.TimeToFrame(desired.PositionMs.Value) &&
@@ -872,7 +904,7 @@ namespace CueGen.Workflow
             var outMsec = GetLoopEnd(content, desired);
             cue.OutMsec = outMsec;
             cue.OutFrame = Generator.TimeToFrame(outMsec);
-            cue.ActiveLoop = 1;
+            cue.ActiveLoop = 0;
             cue.BeatLoopSize = 0x10000 * desired.LoopBeats.Value + 1;
             cue.CueMicrosec = 0;
             cue.Color = 255;

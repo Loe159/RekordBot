@@ -28,7 +28,9 @@ namespace CueGen
             Process[] processes = null;
             try
             {
-                processes = Process.GetProcessesByName("rekordbox");
+                processes = Process.GetProcessesByName("rekordbox")
+                    .Concat(Process.GetProcessesByName("rekordbox.exe"))
+                    .ToArray();
                 return processes.Length > 0;
             }
             finally

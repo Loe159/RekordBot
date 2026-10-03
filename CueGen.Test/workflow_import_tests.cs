@@ -130,7 +130,7 @@ namespace CueGen.Test
 
             var errors = new WorkflowImportValidator(WorkflowTaxonomy.LoadDefault()).Validate(document);
 
-            Assert.That(errors, Has.Some.Contains("audible four-beat vocal section"));
+            Assert.That(errors, Has.Some.Contains("vocal entry"));
             Assert.That(errors, Has.Some.Contains("Hot Cue C must be named one of: DROP -32"));
             Assert.That(errors, Has.Some.Contains("drop_offset_beats must be exactly 32"));
         }
@@ -398,16 +398,79 @@ namespace CueGen.Test
                 .OrderBy(cue => cue.Kind)
                 .ToList();
             Assert.That(managed.Select(cue => cue.Kind), Is.EqualTo(new int?[] { 1, 2, 3, 5, 6, 7, 8, 9 }));
-            Assert.That(managed.Select(cue => cue.ColorTableIndex), Is.EqualTo(new int?[] { 32, 45, 22, 42, 56, 56, 45, 38 }));
+            Assert.That(managed.Select(cue => cue.ColorTableIndex), Is.EqualTo(new int?[] { 32, 45, 22, 42, 56, 45, 45, 38 }));
             Assert.That(managed.Select(cue => cue.Comment), Is.EqualTo(new[]
             {
-                "INTRO", "VOCAL", "DROP -32", "DROP 1", "BREAKDOWN", "PEAK / DROP 2", "VOCAL / HOOK", "LOOP"
+                "INTRO", "VOCAL", "DROP -32", "DROP 1", "BREAKDOWN", "VOCAL PRINCIPAL", "VOCAL / HOOK", "LOOP"
             }));
             var loop = managed.Single(cue => cue.Kind == 9);
-            Assert.That(loop.ActiveLoop, Is.EqualTo(1));
+            Assert.That(loop.ActiveLoop, Is.EqualTo(0));
             Assert.That(loop.Color, Is.EqualTo(255));
             Assert.That(loop.BeatLoopSize, Is.EqualTo(0x10000 * 16 + 1));
             Assert.That(loop.OutMsec, Is.GreaterThan(loop.InMsec));
+        }
+
+        [Test]
+        public void MainVocalFSupportsDryRunIdempotencyAndRemovalWhenNoLongerDistinct()
+        {
+            var cues = AllHotCues();
+            var json = CreateJson("Hot Cues", energy: 4, includeMood: true,
+                genres: new[] { "House" }, yearOrigin: new[] { "2024" },
+                situations: new[] { "Main Floor" }, hotCues: cues);
+            var before = File.ReadAllBytes(databasePath);
+            Assert.That(CreateService(dryRun: true).ImportJson(json).Success, Is.True);
+            Assert.That(File.ReadAllBytes(databasePath), Is.EqualTo(before));
+            var service = CreateService();
+            Assert.That(service.ImportJson(json).Success, Is.True);
+            Assert.That(service.ImportJson(json).Changes, Is.Empty);
+            using (var database = OpenDatabase())
+            {
+                var main = database.Table<Cue>().Single(cue => cue.ContentID == TargetContentId && cue.Kind == 7);
+                Assert.That(main.InMsec, Is.EqualTo(150000));
+                Assert.That(main.Comment, Is.EqualTo("VOCAL PRINCIPAL"));
+                Assert.That(main.ColorTableIndex, Is.EqualTo(45));
+                Assert.That(new RekordboxWorkflowRepository(database).IsContentCueConsistent(TargetContentId), Is.True);
+            }
+            cues.Remove(cues.Single(cue => cue.Slot == "F"));
+            var withoutMain = CreateJson("Hot Cues", energy: 4, includeMood: true,
+                genres: new[] { "House" }, yearOrigin: new[] { "2024" },
+                situations: new[] { "Main Floor" }, hotCues: cues);
+            Assert.That(service.ImportJson(withoutMain).Success, Is.True);
+            Assert.That(service.ImportJson(withoutMain).Changes, Is.Empty);
+            using var verification = OpenDatabase();
+            Assert.That(verification.Table<Cue>().Any(cue => cue.ContentID == TargetContentId && cue.Kind == 7), Is.False);
+            Assert.That(new RekordboxWorkflowRepository(verification).IsContentCueConsistent(TargetContentId), Is.True);
+        }
+
+        [Test]
+        public void ImportDetectsOldAutomaticLoopFlagAndDisablesItIdempotently()
+        {
+            var json = CreateJson("Hot Cues", energy: 5, includeMood: true,
+                genres: new[] { "House" }, yearOrigin: new[] { "2024" },
+                situations: new[] { "Peak Time" }, hotCues: AllHotCues());
+            Assert.That(CreateService().ImportJson(json).Success, Is.True);
+            using (var database = OpenDatabase())
+            {
+                var loop = database.Table<Cue>().Single(cue =>
+                    cue.ContentID == TargetContentId && cue.Kind == 9);
+                loop.ActiveLoop = 1;
+                database.Update(loop);
+                var aggregate = database.Table<ContentCue>().Single(row => row.ContentID == TargetContentId);
+                aggregate.SetCues(database.Table<Cue>().Where(cue => cue.ContentID == TargetContentId).ToList());
+                database.Update(aggregate);
+            }
+
+            var snapshot = File.ReadAllBytes(databasePath);
+            var dryRun = CreateService(dryRun: true).ImportJson(json);
+            Assert.That(dryRun.Success, Is.True, string.Join(Environment.NewLine, dryRun.Errors));
+            Assert.That(dryRun.Changes.Any(change => change.Field == "hot_cues"), Is.True);
+            Assert.That(File.ReadAllBytes(databasePath), Is.EqualTo(snapshot));
+            var applied = CreateService().ImportJson(json);
+            Assert.That(applied.Success, Is.True, string.Join(Environment.NewLine, applied.Errors));
+            using (var database = OpenDatabase())
+                Assert.That(database.Table<Cue>().Single(cue =>
+                    cue.ContentID == TargetContentId && cue.Kind == 9).ActiveLoop, Is.EqualTo(0));
+            Assert.That(CreateService().ImportJson(json).Changes, Is.Empty);
         }
 
         [Test]
@@ -444,8 +507,9 @@ namespace CueGen.Test
                     Is.EqualTo(new[] { WorkflowImportService.ReviewStatus }));
         }
 
-        [Test]
-        public void ManualHotCueCollisionStopsBeforeTransaction()
+        [TestCase("A", 1)]
+        [TestCase("F", 7)]
+        public void ManualHotCueCollisionStopsBeforeTransaction(string slot, int kind)
         {
             using (var database = OpenDatabase())
             {
@@ -457,7 +521,7 @@ namespace CueGen.Test
                     ContentID = content.ID,
                     InMsec = 1000,
                     InFrame = 150,
-                    Kind = 1,
+                    Kind = kind,
                     Color = -1,
                     ContentUUID = content.UUID,
                     UUID = Guid.NewGuid().ToString(),
@@ -474,12 +538,12 @@ namespace CueGen.Test
                 genres: new[] { "House" },
                 yearOrigin: new[] { "2024" },
                 situations: new[] { "Peak Time" },
-                hotCues: ReadyHotCues(),
+                hotCues: AllHotCues(),
                 beatgridVerified: true,
                 quantizeVerified: true));
 
             Assert.That(result.Success, Is.False);
-            Assert.That(result.Errors, Has.Some.Contains("Manual Hot Cue A"));
+            Assert.That(result.Errors, Has.Some.Contains("Manual Hot Cue " + slot));
             Assert.That(File.ReadAllBytes(databasePath), Is.EqualTo(before));
         }
 
@@ -504,7 +568,7 @@ namespace CueGen.Test
                 aggregateJson = database.Table<ContentCue>().Single(row => row.ContentID == TargetContentId).Cues;
                 database.Execute(
                     "CREATE TRIGGER fail_workflow_cue BEFORE INSERT ON djmdCue " +
-                    "BEGIN SELECT RAISE(ABORT, 'forced cue failure'); END");
+                    "WHEN NEW.Kind = 7 BEGIN SELECT RAISE(ABORT, 'forced cue failure'); END");
             }
 
             var result = service.ImportJson(CreateJson(
@@ -514,7 +578,7 @@ namespace CueGen.Test
                 genres: new[] { "House" },
                 yearOrigin: new[] { "2024" },
                 situations: new[] { "Peak Time" },
-                hotCues: ReadyHotCues(),
+                hotCues: AllHotCues(),
                 beatgridVerified: true,
                 quantizeVerified: true));
 
@@ -621,7 +685,7 @@ namespace CueGen.Test
                 new() { Slot = "C", Name = "DROP -32", Color = "Green", PositionMs = 60000, PhraseStartVerified = false, DropOffsetBeats = 32 },
                 new() { Slot = "D", Name = "DROP 1", Color = "Red", PositionMs = 90000, PhraseStartVerified = true },
                 new() { Slot = "E", Name = "BREAKDOWN", Color = "Purple", PositionMs = 120000, PhraseStartVerified = true },
-                new() { Slot = "F", Name = "PEAK / DROP 2", Color = "Purple", PositionMs = 150000, PhraseStartVerified = true },
+                new() { Slot = "F", Name = "VOCAL PRINCIPAL", Color = "Pink", PositionMs = 150000, PhraseStartVerified = false, VocalSectionVerified = true },
                 new() { Slot = "G", Name = "VOCAL / HOOK", Color = "Pink", PositionMs = 180000, PhraseStartVerified = true },
                 new() { Slot = "H", Name = "LOOP", Color = "Orange", PositionMs = 210000, PhraseStartVerified = true, LoopBeats = 16 }
             };

@@ -70,8 +70,9 @@ namespace CueGen.Workflow
                     return result;
                 }
 
+                RekordboxWorkflowRepository repository = null;
                 foreach (var content in selected)
-                    result.Tracks.Add(ProcessTrack(database, content, contentsByPath));
+                    result.Tracks.Add(ProcessTrack(database, ref repository, content, contentsByPath));
 
                 result.Success = result.Tracks.All(track => track.Success);
                 return result;
@@ -85,6 +86,7 @@ namespace CueGen.Workflow
 
         private WorkflowHotCueTrackResult ProcessTrack(
             SQLiteConnection database,
+            ref RekordboxWorkflowRepository repository,
             Content content,
             IReadOnlyDictionary<string, List<Content>> contentsByPath)
         {
@@ -94,19 +96,30 @@ namespace CueGen.Workflow
                 Path = content.FolderPath
             };
 
+            var mutationAttempted = false;
             try
             {
-                var repository = new RekordboxWorkflowRepository(database);
                 var timeline = analysisReader.Read(content, config);
                 var databaseDirectory = Path.GetDirectoryName(Path.GetFullPath(config.DatabasePath)) ?? string.Empty;
                 var vocalWaveformWarning = AttachVocalWaveform(content, timeline, contentsByPath, databaseDirectory);
                 var proposal = ruleEngine.Generate(timeline, taxonomy);
                 if (vocalWaveformWarning != null)
                     proposal.Warnings.Add(vocalWaveformWarning);
-                var memoryCueProposal = memoryCueRuleEngine.Generate(
-                    timeline,
-                    repository.GetAllMemoryCueStates(content.ID),
-                    content.Length.HasValue ? content.Length.Value * 1000 : (int?)null);
+                var trackRepository = repository ??= new RekordboxWorkflowRepository(database);
+                if (config.PreserveWorkflowPlacements)
+                    PreserveExistingHotCuePlacements(trackRepository, content.ID, proposal, timeline);
+                var memoryCueProposal = config.PreserveWorkflowPlacements
+                    ? new WorkflowMemoryCueProposal {
+                        MemoryCues = trackRepository.GetWorkflowMemoryCueStates(content.ID)
+                            .Select(cue => new WorkflowMemoryCue {
+                                Name = cue.Name, PositionMs = cue.PositionMs,
+                                BeatIndex = timeline.FindNearestBeatIndex(cue.PositionMs),
+                                LoopBeats = cue.LoopBeats, LoopEndMs = cue.LoopEndMs
+                            }).ToList()
+                    }
+                    : memoryCueRuleEngine.Generate(timeline,
+                        trackRepository.GetAllMemoryCueStates(content.ID),
+                        content.Length.HasValue ? content.Length.Value * 1000 : (int?)null);
                 result.HotCues = proposal.HotCues;
                 result.Evidence = proposal.Evidence;
                 result.Warnings = proposal.Warnings.ToList();
@@ -114,7 +127,7 @@ namespace CueGen.Workflow
                 foreach (var warning in memoryCueProposal.Warnings)
                     result.Warnings.Add(warning);
 
-                var document = BuildDocument(repository, content, proposal, result.Warnings);
+                var document = BuildDocument(trackRepository, content, proposal, result.Warnings);
                 result.Status = document.Status;
                 result.Ready = document.Status == null;
 
@@ -122,13 +135,15 @@ namespace CueGen.Workflow
                 if (validationErrors.Count > 0)
                     throw new InvalidOperationException(string.Join("; ", validationErrors));
 
-                repository.ValidateHotCuePreflight(content, document.HotCues);
-                repository.ValidateMemoryCuePreflight(content, memoryCueProposal.MemoryCues);
-                repository.ValidatePlaylistPreflight(document.DesiredPlaylists);
-                result.Changes = importService.BuildChanges(repository, content, document);
-                AddMemoryCueChange(result.Changes, repository, content.ID, memoryCueProposal.MemoryCues);
+                trackRepository.ValidateHotCuePreflight(content, document.HotCues);
+                if (!config.PreserveWorkflowPlacements)
+                    trackRepository.ValidateMemoryCuePreflight(content, memoryCueProposal.MemoryCues);
+                trackRepository.ValidatePlaylistPreflight(document.DesiredPlaylists);
+                result.Changes = importService.BuildChanges(trackRepository, content, document);
+                if (!config.PreserveWorkflowPlacements)
+                    AddMemoryCueChange(result.Changes, trackRepository, content.ID, memoryCueProposal.MemoryCues);
                 var reviewDisposition = importService.FinalizeChangesForReview(
-                    repository,
+                    trackRepository,
                     content.ID,
                     result.Changes);
                 if (reviewDisposition != WorkflowReviewDisposition.NotRequired)
@@ -139,10 +154,12 @@ namespace CueGen.Workflow
 
                 if (!config.DryRun && result.Changes.Count > 0)
                 {
+                    mutationAttempted = true;
                     database.RunInTransaction(() =>
                     {
-                        importService.Apply(repository, content, document, reviewDisposition);
-                        repository.SyncMemoryCues(content, memoryCueProposal.MemoryCues);
+                        importService.Apply(trackRepository, content, document, reviewDisposition);
+                        if (!config.PreserveWorkflowPlacements)
+                            trackRepository.SyncMemoryCues(content, memoryCueProposal.MemoryCues);
                     });
                 }
 
@@ -150,11 +167,45 @@ namespace CueGen.Workflow
             }
             catch (Exception exception)
             {
+                // A rolled-back transaction may have changed cached lists and ID/USN counters.
+                if (mutationAttempted)
+                    repository = null;
                 result.Errors.Add(exception.Message);
                 result.Ready = false;
             }
 
             return result;
+        }
+
+        private void PreserveExistingHotCuePlacements(
+            RekordboxWorkflowRepository repository, string contentId,
+            WorkflowHotCueProposal proposal, WorkflowPhraseTimeline timeline)
+        {
+            foreach (var existing in repository.GetManagedHotCueStates(contentId, taxonomy)
+                .Where(cue => cue.Slot != "B" && cue.Slot != "F" && cue.Slot != "H"))
+            {
+                var desired = proposal.HotCues.SingleOrDefault(cue => cue.Slot == existing.Slot);
+                if (desired == null)
+                {
+                    desired = new WorkflowHotCue {
+                        Slot = existing.Slot, Name = existing.Name, Color = existing.Color,
+                        PositionMs = existing.PositionMs, PhraseStartVerified = true,
+                        DropOffsetBeats = existing.Slot == "C" ? 32 : (int?)null
+                    };
+                    proposal.HotCues.Add(desired);
+                    proposal.Evidence.Add(new WorkflowHotCueEvidence { Slot = existing.Slot });
+                }
+                desired.PositionMs = existing.PositionMs;
+                desired.PreserveExistingRow = true;
+                var evidence = proposal.Evidence.Single(item => item.Slot == existing.Slot);
+                evidence.Rule = "preserved_existing_cue";
+                evidence.BeatIndex = timeline.FindNearestBeatIndex(existing.PositionMs);
+                evidence.SourcePositionMs = existing.PositionMs;
+            }
+            proposal.HotCues = proposal.HotCues.OrderBy(cue => cue.Slot, StringComparer.Ordinal).ToList();
+            var present = new HashSet<string>(proposal.HotCues.Select(cue => cue.Slot), StringComparer.Ordinal);
+            proposal.Complete = taxonomy.HotCues.Where(pair => pair.Value.Required)
+                .All(pair => present.Contains(pair.Key));
         }
 
         private string AttachVocalWaveform(
@@ -366,6 +417,7 @@ namespace CueGen.Workflow
             return before.Count == after.Count && before.Zip(after, (left, right) =>
                 left.Name == right.Name &&
                 left.PositionMs == right.PositionMs &&
+                left.ActiveLoop == right.ActiveLoop &&
                 left.LoopBeats == right.LoopBeats &&
                 left.LoopEndMs == right.LoopEndMs).All(equal => equal);
         }

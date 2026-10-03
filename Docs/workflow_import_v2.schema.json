@@ -136,12 +136,14 @@
         "position_ms": {"type": "integer", "minimum": 0},
         "phrase_start_verified": {"type": "boolean"},
         "vocal_section_verified": {"type": ["boolean", "null"]},
+        "loop_start_verified": {"type": ["boolean", "null"]},
         "drop_offset_beats": {"type": ["integer", "null"]},
         "loop_beats": {"type": ["integer", "null"], "enum": [8, 16, null]}
       },
       "allOf": [
+        {"if": {"properties": {"slot": {"not": {"const": "H"}}}}, "then": {"properties": {"loop_start_verified": {"enum": [false, null]}}}},
         {
-          "if": {"properties": {"slot": {"not": {"const": "B"}}}},
+          "if": {"properties": {"slot": {"not": {"enum": ["B", "F"]}}}},
           "then": {"properties": {"vocal_section_verified": {"enum": [false, null]}}}
         },
         {
@@ -157,9 +159,9 @@
         {"allOf": [{"$ref": "#/$defs/hot_cue_base"}, {"required": ["drop_offset_beats"], "properties": {"slot": {"const": "C"}, "name": {"const": "DROP -32"}, "color": {"const": "Green"}, "drop_offset_beats": {"const": 32}, "loop_beats": {"type": "null"}}}]},
         {"allOf": [{"$ref": "#/$defs/hot_cue_base"}, {"properties": {"slot": {"const": "D"}, "name": {"const": "DROP 1"}, "color": {"const": "Red"}, "phrase_start_verified": {"const": true}, "loop_beats": {"type": "null"}}}]},
         {"allOf": [{"$ref": "#/$defs/hot_cue_base"}, {"properties": {"slot": {"const": "E"}, "name": {"const": "BREAKDOWN"}, "color": {"const": "Purple"}, "phrase_start_verified": {"const": true}, "loop_beats": {"type": "null"}}}]},
-        {"allOf": [{"$ref": "#/$defs/hot_cue_base"}, {"properties": {"slot": {"const": "F"}, "name": {"const": "PEAK / DROP 2"}, "color": {"const": "Purple"}, "phrase_start_verified": {"const": true}, "loop_beats": {"type": "null"}}}]},
+        {"allOf": [{"$ref": "#/$defs/hot_cue_base"}, {"properties": {"slot": {"const": "F"}, "name": {"const": "VOCAL PRINCIPAL"}, "color": {"const": "Pink"}, "loop_beats": {"type": "null"}, "vocal_section_verified": {"const": true}}, "required": ["vocal_section_verified"]}]},
         {"allOf": [{"$ref": "#/$defs/hot_cue_base"}, {"properties": {"slot": {"const": "G"}, "name": {"const": "VOCAL / HOOK"}, "color": {"const": "Pink"}, "phrase_start_verified": {"const": true}, "loop_beats": {"type": "null"}}}]},
-        {"allOf": [{"$ref": "#/$defs/hot_cue_base"}, {"required": ["loop_beats"], "properties": {"slot": {"const": "H"}, "name": {"const": "LOOP"}, "color": {"const": "Orange"}, "phrase_start_verified": {"const": true}, "loop_beats": {"enum": [8, 16]}}}]}
+        {"allOf": [{"$ref": "#/$defs/hot_cue_base"}, {"required": ["loop_beats"], "properties": {"slot": {"const": "H"}, "name": {"const": "LOOP"}, "color": {"const": "Orange"}, "loop_beats": {"enum": [8, 16]}}, "anyOf": [{"properties": {"phrase_start_verified": {"const": true}}}, {"required": ["loop_start_verified"], "properties": {"loop_start_verified": {"const": true}}}]}]}
       ]
     }
   }

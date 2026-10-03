@@ -124,8 +124,9 @@ step does not add the review marker.
 Use `status: null` only to request READY. READY requires complete mood, energy,
 grouped tags with at least one genre, `beatgrid_verified: true`,
 `quantize_verified: true`, and canonical Hot Cues A, B, C, D, E, and H. A, D,
-E, and H must have `phrase_start_verified: true`. B must have
-`vocal_section_verified: true`; C is an exact 32-beat offset before D. If any
+and E must have `phrase_start_verified: true`. H must verify either a phrase
+start or a downbeat loop start (`loop_start_verified: true`). B must have
+`vocal_section_verified: true`; optional F requires the same evidence flag. C is an exact 32-beat offset before D. If any
 invariant fails, validation
 stops before opening a transaction and the existing `Hot Cues` status remains.
 
@@ -138,24 +139,67 @@ stops before opening a transaction and the existing `Hot Cues` status remains.
 | C | `DROP -32` | Green | 3 |
 | D | `DROP 1` | Red | 5 |
 | E | `BREAKDOWN` | Purple | 6 |
-| F | `PEAK / DROP 2` | Purple | 7 |
+| F | `VOCAL PRINCIPAL` | Pink | 7 |
 | G | `VOCAL / HOOK` | Pink | 8 |
 | H | `LOOP` | Orange | 9 |
 
 The deterministic generator applies these rules:
 
 - A is the first beat of the first phrase.
-- B is the first beat of the first audible vocal section. RekordBot reads the
-  detailed waveform of the analyzed `_vocal` stem, treats a beat as vocal when
-  its mean height is at least 2.0, and requires four consecutive vocal beats.
-  Shorter appearances are ignored.
+- B marks the first vocal appearance, including quiet or short introductory phrases.
+  On the existing `_vocal` stem envelope, height must be at least 2.0 for at least
+  400 ms of active samples across a phrase spanning at least 500 ms. Silent gaps
+  up to 200 ms join words; isolated shorter stem residuals are rejected. B snaps
+  to the nearest bar start (beat 1, earlier bar in a tie). In 4/4, one bar is
+  one measure of four beats. Evidence retains the onset before snapping.
+- F optionally marks a later sung section lasting strictly more than two
+  measures (8 beats). Vocal samples of height at least 2.0 join across pauses
+  of at most two beats. The section must also contain prominence evidence:
+  four consecutive beats with mean height at least 2.0, or three out of four
+  within the first bar of a new phrase, with window mean at least 2.0 and
+  first beat mean at least 1.0. Short strong passages are skipped so they cannot
+  hide a later long section. An immediately preceding quiet section lasting
+  over 8 beats is included when it is in the same phrase and separated by no
+  more than one bar. This recovers weak sung lead-ins without treating every
+  isolated stem residual as a main vocal.
+  F snaps to the nearest phrase change or 16-beat block boundary counted from
+  each phrase start, with the earlier boundary winning a tie. It is omitted
+  when the first appearance B already starts that main section or both cues
+  snap to the same position. Evidence retains the unsnapped section onset.
+  The vocal stem envelope cannot distinguish a melody from a voice reliably.
 - D is the first Chorus immediately preceded by Up, or the first Chorus as fallback.
 - C is exactly 32 beats before D and is omitted when D has fewer than 32
   preceding beats. Its position is independent of B, and its contract evidence
   is `drop_offset_beats: 32`.
 - E is the first Down after D, or the first Bridge after D as fallback.
-- H starts on the first beat of the last Outro and loops 16 beats, or 8 when 16
-  does not fit. F and G are not assigned automatically.
+  If neither exists after D, E uses the first Down anywhere in the track,
+  including before D. It stays absent when none of these candidates exists.
+- H first searches the final Outro, then the first Intro, then all remaining
+  phrases. Within each region, any qualifying 16-beat loop takes priority over
+  an 8-beat loop. Loops remain downbeat-to-downbeat and inside one phrase.
+  Outro and body loops require mean waveform height at least 2.0, boundary
+  mean absolute difference at most 2.0 over ±100 ms, and repetition difference
+  at most 1.0. Repetition compares 16 envelope samples per beat against an
+  adjacent complete cycle, or the two loop halves when no complete cycle fits.
+  Within the preferred length the lowest boundary/repetition score wins, then
+  the earlier position.
+  Intro loops use a complete adjacent cycle, no vocal beat with mean height
+  at least 2.0, a forward attack difference at most 2.0 over 100 ms, full-cycle
+  sample difference at most 2.0 and beat-mean difference at most 1.0. They
+  prefer the earliest suitable downbeat within the preferred length. Forward
+  attacks avoid comparing a track-start fade-in against unrelated pre-roll.
+  H is omitted if no region qualifies; its loop never activates automatically.
+  Envelope checks do not guarantee melodic continuity by ear. G is not
+  assigned automatically.
+
+For vocal/loop calibration on an already reviewed library, add
+`--preserve-workflow-placements`. B, F and H use the new rules; existing other
+managed Hot Cue positions are retained and Memory Cues are not synchronized.
+Missing managed roles can still be added, including E from the first-Down fallback.
+This preserves manual timing edits and FIN loop metadata even when Rekordbox
+has since adjusted the beatgrid or waveform analysis. Normal generation still
+calculates the complete workflow cue set. Dry-run and transactional writes
+apply to both modes.
 
 The `_vocal` stem must already exist as an analyzed Rekordbox content row. The
 batch reads its preserved `PWV3` envelope only; it never runs Demucs or mutates
@@ -165,6 +209,9 @@ adds a warning, and keeps the track in `Hot Cues`. Rows whose file name ends in
 matches them.
 
 H requires `loop_beats` equal to 8 or 16. Other slots do not accept a loop.
+H can use `loop_start_verified: true` when the loop begins on a downbeat inside
+a phrase rather than exactly at its start, including Intro and body fallbacks. This optional evidence field
+is accepted only for H; existing phrase-start evidence remains supported.
 Positions are non-negative milliseconds and must not exceed the track duration.
 
 The batch command writes every safely generated partial set, but READY is granted
@@ -196,6 +243,7 @@ track. It preserves unrelated manual Memory Cues and applies these rules:
   final 128 beats. RekordBot compares the detailed ANLZ waveform envelope around
   both boundaries, rejects loops whose mean waveform height is below the audible
   threshold, and omits `FIN` with a warning when no candidate passes both tests.
+  Its placement rules are unchanged by the H repetition checks.
 - `VOCAL MANUEL`, an eligible `FIN`, and all manual cues consume capacity first. Remaining
   candidates prioritize every `-32`, then every `-64`, and so on; equal
   distances use chronological order.
@@ -205,6 +253,22 @@ track. It preserves unrelated manual Memory Cues and applies these rules:
 Rekordbox orders Memory Cues chronologically. Automatic cues before
 `VOCAL MANUEL` are intentionally retained, so `VOCAL MANUEL` is not guaranteed
 to be selected automatically when the track loads.
+
+All workflow-generated loops, including Hot Cue H and Memory Cue FIN, are saved
+with `ActiveLoop = 0`: playback does not automatically activate them.
+To disable activation on existing RekordBot-owned loops without moving any cue,
+use the separate maintenance command:
+
+```powershell
+CueGen.Console.exe --deactivate-generated-loops --workflow-hotcues- --database copied-master.db --dryrun
+```
+
+Remove `--dryrun` after reviewing the result and closing Rekordbox. The operation
+updates the cue rows and their aggregate JSON in one transaction, preserves
+manual loops, positions, loop lengths, tags and playlists, and is idempotent.
+`--workflow-hotcues-` overrides automatic workflow selection from environment
+variables. The maintenance mode cannot be combined with import, workflow cue
+generation or Airtable synchronization.
 
 ## Managed playlists
 

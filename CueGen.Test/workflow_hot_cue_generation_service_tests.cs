@@ -103,6 +103,7 @@ namespace CueGen.Test
                 Assert.That(memoryCues.Any(cue => cue.Comment == WorkflowMemoryCueRuleEngine.ManualVocalName), Is.True);
                 var safety = memoryCues.Single(cue => cue.Comment == WorkflowMemoryCueRuleEngine.SafetyLoopName);
                 Assert.That(safety.BeatLoopSize, Is.EqualTo(0x10000 * 4 + 1));
+                Assert.That(safety.ActiveLoop, Is.EqualTo(0));
                 Assert.That(new RekordboxWorkflowRepository(database).IsContentCueConsistent(TargetContentId), Is.True);
                 Assert.That(GetStatus(database), Is.EqualTo(new[] { WorkflowImportService.ReviewStatus }));
             }
@@ -112,6 +113,47 @@ namespace CueGen.Test
             Assert.That(repeated.Tracks.Single().Changes, Is.Empty);
             using var verification = OpenDatabase();
             Assert.That(GetStatus(verification), Is.EqualTo(new[] { WorkflowImportService.ReviewStatus }));
+        }
+
+        [Test]
+        public void CalibrationPreservesReviewedHotCuesAndAllMemoryRowsExactly()
+        {
+            Assert.That(CreateService().Generate().Success, Is.True);
+            string protectedBefore;
+            using (var database = OpenDatabase())
+            {
+                var intro = database.Table<Cue>().Single(cue => cue.ContentID == TargetContentId && cue.Kind == 1);
+                intro.InMsec += 123;
+                database.Update(intro);
+                var memories = database.Table<Cue>().Where(cue => cue.ContentID == TargetContentId && cue.Kind == 0).ToList();
+                foreach (var cue in memories)
+                {
+                    if (cue.Comment == WorkflowMemoryCueRuleEngine.SafetyLoopName)
+                        cue.BeatLoopSize = 0;
+                    else if (cue.Comment != WorkflowMemoryCueRuleEngine.ManualVocalName)
+                        cue.InMsec += 5;
+                    database.Update(cue);
+                }
+                protectedBefore = JsonConvert.SerializeObject(database.Table<Cue>()
+                    .Where(cue => cue.ContentID == TargetContentId && (cue.Kind == 0 || cue.Kind == 1))
+                    .OrderBy(cue => cue.ID).ToList());
+            }
+            var config = CreateConfig();
+            config.PreserveWorkflowPlacements = true;
+            config.DryRun = true;
+            var bytes = File.ReadAllBytes(databasePath);
+            Assert.That(new WorkflowHotCueGenerationService(config).Generate().Success, Is.True);
+            Assert.That(File.ReadAllBytes(databasePath), Is.EqualTo(bytes));
+            config.DryRun = false;
+            var service = new WorkflowHotCueGenerationService(config);
+            var result = service.Generate();
+            Assert.That(result.Success, Is.True, string.Join(Environment.NewLine, result.Tracks.SelectMany(t => t.Errors)));
+            Assert.That(result.Tracks.Single().Changes.Any(change => change.Field == "memory_cues"), Is.False);
+            using (var database = OpenDatabase())
+                Assert.That(JsonConvert.SerializeObject(database.Table<Cue>()
+                    .Where(cue => cue.ContentID == TargetContentId && (cue.Kind == 0 || cue.Kind == 1))
+                    .OrderBy(cue => cue.ID).ToList()), Is.EqualTo(protectedBefore));
+            Assert.That(service.Generate().Tracks.Single().Changes, Is.Empty);
         }
 
         [Test]
@@ -230,6 +272,51 @@ namespace CueGen.Test
         }
 
         [Test]
+        public void BatchReloadsCachedStateAfterRollbackAndProcessesTheNextTrackIdempotently()
+        {
+            const string secondId = "batch-second-track";
+            string beforeCues;
+            using (var database = OpenDatabase())
+            {
+                var first = database.Table<Content>().Single(c => c.ID == TargetContentId);
+                var second = JsonConvert.DeserializeObject<Content>(JsonConvert.SerializeObject(first));
+                second.ID = secondId;
+                second.UUID = Guid.NewGuid().ToString();
+                second.FolderPath = first.FolderPath.Replace("Mutex.mp3", "Mutex2.mp3");
+                database.Insert(second);
+                beforeCues = JsonConvert.SerializeObject(database.Table<Cue>()
+                    .Where(c => c.ContentID == TargetContentId).ToList());
+                // Fail after managed playlist definitions and cue caches have already changed.
+                database.Execute("CREATE TRIGGER fail_first_track BEFORE INSERT ON djmdSongPlaylist " +
+                    "WHEN NEW.ContentID = '" + TargetContentId + "' " +
+                    "BEGIN SELECT RAISE(ABORT, 'forced first-track failure'); END");
+            }
+            var config = CreateConfig();
+            config.FileGlob = "**/Microgainz - Mutex*.mp3";
+            var service = new WorkflowHotCueGenerationService(config);
+
+            var firstRun = service.Generate();
+
+            Assert.That(firstRun.SelectedCount, Is.EqualTo(2));
+            Assert.That(firstRun.Tracks.Single(t => t.ContentId == TargetContentId).Success, Is.False);
+            Assert.That(firstRun.Tracks.Single(t => t.ContentId == secondId).Success, Is.True,
+                string.Join(Environment.NewLine, firstRun.Tracks.Single(t => t.ContentId == secondId).Errors));
+            using (var database = OpenDatabase())
+            {
+                Assert.That(JsonConvert.SerializeObject(database.Table<Cue>()
+                    .Where(c => c.ContentID == TargetContentId).ToList()), Is.EqualTo(beforeCues));
+                Assert.That(new RekordboxWorkflowRepository(database).IsContentCueConsistent(secondId), Is.True);
+                var playlistIds = database.Table<Playlist>().ToList().Select(p => p.ID).ToHashSet();
+                Assert.That(database.Table<SongPlaylist>().Where(r => r.ContentID == secondId)
+                    .ToList().All(r => playlistIds.Contains(r.PlaylistID)), Is.True);
+            }
+
+            var secondRun = service.Generate();
+            Assert.That(secondRun.Tracks.Single(t => t.ContentId == secondId).Success, Is.True);
+            Assert.That(secondRun.Tracks.Single(t => t.ContentId == secondId).Changes, Is.Empty);
+        }
+
+        [Test]
         public void CueFailureRollsBackTheTrackAndReportsTheError()
         {
             using (var database = OpenDatabase())
@@ -252,6 +339,94 @@ namespace CueGen.Test
                 Is.EqualTo(0));
             Assert.That(verification.Table<Playlist>().Count(), Is.EqualTo(0));
             Assert.That(GetStatus(verification), Is.EqualTo(new[] { "Hot Cues" }));
+        }
+
+        [Test]
+        public void DeactivatesOldGeneratedLoopsWithoutMovingValidatedCuesOrManualLoops()
+        {
+            Assert.That(CreateService().Generate().Success, Is.True);
+            string[] generatedLoopIds;
+            const string manualLoopId = "manual-active-loop";
+            string baseline;
+            using (var db = OpenDatabase()) {
+                var loops = db.Table<Cue>().Where(c => c.ContentID == TargetContentId && c.BeatLoopSize != null).ToList();
+                Assert.That(loops, Is.Not.Empty);
+                generatedLoopIds = loops.Select(c => c.ID).ToArray();
+                foreach (var loop in loops) { loop.ActiveLoop = 1; db.Update(loop); }
+                db.Insert(new Cue { ID = manualLoopId, ContentID = TargetContentId,
+                    UUID = Guid.NewGuid().ToString(), Kind = 0, InMsec = 12345,
+                    OutMsec = 14345, BeatLoopSize = 0x10000 * 4 + 1, ActiveLoop = 1,
+                    Comment = "MY LOOP" });
+                baseline = CuePositions(db);
+            }
+            var before = File.ReadAllBytes(databasePath);
+            var dry = new WorkflowLoopDeactivationService(new Config { DatabasePath = databasePath, UseSqlCipher = false, DryRun = true }).Deactivate();
+            Assert.That(dry.Success, Is.True);
+            Assert.That(dry.Changes, Has.Count.EqualTo(1));
+            Assert.That(File.ReadAllBytes(databasePath), Is.EqualTo(before));
+
+            var written = new WorkflowLoopDeactivationService(CreateConfig()).Deactivate();
+            Assert.That(written.Success, Is.True, string.Join("; ", written.Errors));
+            using (var db = OpenDatabase()) {
+                Assert.That(CuePositions(db), Is.EqualTo(baseline));
+                Assert.That(db.Table<Cue>().Where(c => generatedLoopIds.Contains(c.ID)).All(c => c.ActiveLoop == 0), Is.True);
+                Assert.That(db.Find<Cue>(manualLoopId).ActiveLoop, Is.EqualTo(1));
+                Assert.That(new RekordboxWorkflowRepository(db).IsContentCueConsistent(TargetContentId), Is.True);
+            }
+            Assert.That(new WorkflowLoopDeactivationService(CreateConfig()).Deactivate().Changes, Is.Empty);
+        }
+
+        [Test]
+        public void LoopDeactivationRollsBackEveryChangeWhenCueAggregateUpdateFails()
+        {
+            Assert.That(CreateService().Generate().Success, Is.True);
+            string baseline;
+            using (var db = OpenDatabase()) {
+                foreach (var loop in db.Table<Cue>().Where(c => c.BeatLoopSize != null).ToList()) {
+                    loop.ActiveLoop = 1; db.Update(loop);
+                }
+                baseline = JsonConvert.SerializeObject(db.Table<Cue>().OrderBy(c=>c.ID).ToList());
+                db.Execute("CREATE TRIGGER fail_loop_aggregate BEFORE UPDATE ON contentCue " +
+                    "BEGIN SELECT RAISE(ABORT, 'forced loop aggregate failure'); END");
+            }
+            var result = new WorkflowLoopDeactivationService(CreateConfig()).Deactivate();
+            Assert.That(result.Success, Is.False);
+            Assert.That(result.Errors, Has.Some.Contains("forced loop aggregate failure"));
+            using var verification = OpenDatabase();
+            Assert.That(JsonConvert.SerializeObject(verification.Table<Cue>().OrderBy(c=>c.ID).ToList()), Is.EqualTo(baseline));
+        }
+
+        [Test]
+        public void GenerationDetectsAndDisablesOldActiveFlagsEvenWhenPositionsAreUnchanged()
+        {
+            Assert.That(CreateService().Generate().Success, Is.True);
+            string before;
+            using (var db = OpenDatabase()) {
+                foreach (var loop in db.Table<Cue>().Where(c => c.BeatLoopSize != null).ToList()) {
+                    loop.ActiveLoop = 1; db.Update(loop);
+                }
+                var content = db.Table<Content>().Single(c=>c.ID == TargetContentId);
+                var aggregate = db.Table<ContentCue>().Single(c=>c.ContentID == TargetContentId);
+                aggregate.SetCues(db.Table<Cue>().Where(c=>c.ContentID == TargetContentId).OrderBy(c=>c.InMsec).ToList());
+                db.Update(aggregate);
+                before = CuePositions(db);
+            }
+            var dry = CreateService(dryRun: true).Generate();
+            Assert.That(dry.Success, Is.True);
+            Assert.That(dry.Tracks.Single().Changes.Any(c=>c.Field == "memory_cues"), Is.True);
+            Assert.That(CreateService().Generate().Success, Is.True);
+            using (var db = OpenDatabase()) {
+                Assert.That(CuePositions(db), Is.EqualTo(before));
+                Assert.That(db.Table<Cue>().Where(c=>c.BeatLoopSize != null).All(c=>c.ActiveLoop == 0), Is.True);
+            }
+            Assert.That(CreateService().Generate().Tracks.Single().Changes, Is.Empty);
+        }
+
+        private static string CuePositions(SQLiteConnection db)
+        {
+            return JsonConvert.SerializeObject(db.Table<Cue>().ToList()
+                .OrderBy(c=>c.Kind).ThenBy(c=>c.InMsec).ThenBy(c=>c.Comment)
+                .Select(c=>new {c.Kind,c.InMsec,c.OutMsec,c.Comment,c.BeatLoopSize}));
         }
 
         private void StageMetadata()

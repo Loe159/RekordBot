@@ -299,6 +299,7 @@ namespace CueGen.Workflow
                 left.Name == right.Name &&
                 left.ColorTableIndex == right.ColorTableIndex &&
                 left.PositionMs == right.PositionMs &&
+                left.ActiveLoop == right.ActiveLoop &&
                 left.LoopBeats == right.LoopBeats).All(equal => equal);
         }
 
